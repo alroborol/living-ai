@@ -1,9 +1,11 @@
+from bs4 import BeautifulSoup
 import ollama
-import json
-import io, sys
-import subprocess
+from googlesearch import search
+import requests
+
 
 LLM_MODEL_NAME = 'mistral-nemo'
+#LLM_MODEL_NAME = 'granite3.1-dense:2b'
 
 def query_gemma2(text):
     options = ollama.Options(
@@ -22,9 +24,13 @@ memory_storage = []
 
 def print_memory():
     global memory_storage
-    print(f'''=========Memory=========\n{memory_storage}i\n======================''')
+    print(f'''=========Memory=========\n{memory_storage}\n======================''')
+    return memory_storage
 
 def store_memory(text):
+    global memory_storage
+    if len(memory_storage) > 20:
+        get_memory()
     store_memory_directly(text)
 
 def store_memory_directly(text):
@@ -76,21 +82,39 @@ def get_memory_randomly():
         # Merge the selected items into a single string
         merged_string = ''.join(random_strings)
         print(f"Merged string: {merged_string}")
-        
+
         # Delete the selected items from the original list
         for item in random_strings:
             memory_storage.remove(item)
         memory = ''.join(random_strings)
 
+working_memory_storage = []
+def get_working_memory():
+    global working_memory_storage
+    return '\n\n'.join(working_memory_storage)
+
+def store_working_memory(memory):
+    global working_memory_storage
+    WORKING_MEMORY_COUNT = 5
+    working_memory_storage.append(memory)
+    if len(working_memory_storage) > WORKING_MEMORY_COUNT:
+        working_memory_storage.pop(0)
 
 # Speak
 def speak(text, filename='output.txt'):
+    print(f'''\n=========Speaking=========\n{text}\n======================''')
     try:
-        with open(filename, 'a') as file:
-            file.write(text + '\n')
+        with open(filename, 'w') as file:
+            file.write(f"{text}\n")
     except FileNotFoundError:
         with open(filename, 'w') as file:
-            file.write(text + '\n')
+            file.write(f"{text}\n")
+
+def print_speak(filename='output.txt'):
+    with open(filename, "r") as f:
+        content = f.read()
+    return content
+
 
 skipped_rounds = 0
 # Do nothing
@@ -100,28 +124,23 @@ def do_nothing():
 
 # Search Google
 def get_info_from_internet(query: str) -> str:
-    import requests
-    from bs4 import BeautifulSoup
+    info = ''
+    results = search(query, num_results=1, unique=True)
+    for i, result in enumerate(results, start=1):
+        print(f"{i}. {result}")
+        # Get HTML source code of the webpage
+        response = requests.get(result)
 
-    def fetch_content(url):
-        try:
-            response = requests.get(url)
-            response.raise_for_status()
-        except requests.exceptions.HTTPError as errh:
-            return 'HTTP Error: ' + str(errh)
-        except requests.exceptions.ConnectionError as errc:
-            return 'Error Connecting: ' + str(errc)
-        except requests.exceptions.Timeout as errt:
-            return 'Timeout Error: ' + str(errt)
-        except requests.exceptions.RequestException as err:
-            return 'OOps: Something Else ' + str(err)
-
+        # Parse the source code using BeautifulSoup
         soup = BeautifulSoup(response.text, 'html.parser')
-        return soup.get_text()
 
-    urls = ['https://www.google.com/search?q=' + query]
-    content = fetch_content(urls[0])
-    return content
+        # Extract the plain text content
+        text = soup.get_text()
+
+        # Print the plain text
+        print(text)
+        info += text
+    return info[:200]
 
 
 # Wrapper function that processes the JSON and calls the specified function
@@ -130,13 +149,13 @@ def execute_function_call(json_input):
     try:
         json_input = json_input['tool_calls']
     except KeyError:
-        return
+        return None
     for json_input_item in json_input:
         print(f'Executing: {json_input}')
         function_call = json_input_item.get('function')
         if not function_call:
             return "Invalid JSON format: 'function' key not found."
-        
+
         function_name = function_call.get('name')
         arguments = function_call.get('arguments', {})
 
@@ -146,11 +165,15 @@ def execute_function_call(json_input):
             try:
                 # Execute the function with the given arguments and return the result
                 result = func(**arguments)
-                return result
+                return f'''ACTION: {function_name}({arguments})
+                CONSEQUENCE: {result}
+                '''
             except TypeError as e:
-                return f"Error executing function '{function_name}': {str(e)}"
+                print(f"Error executing function '{function_name}': {str(e)}")
+                return None
         else:
-            return f"Function '{function_name}' is not defined."
+            print(f"Function '{function_name}' is not defined.")
+            return None
     print(f'Execution ended')
 
 
@@ -161,16 +184,16 @@ def handle_task(message):
         num_thread=21# Adjust based on your system's CPU capabilities
     )
     response = ollama.chat(
-        model='mistral-nemo',
+        model=LLM_MODEL_NAME,
         messages=[{'role': 'user', 'content':
             message}],
-    
+
     		# provide a weather checking tool to the model
         tools=[{
           'type': 'function',
           'function': {
             'name': 'speak',
-            'description': 'Speak the given text. Share it to the user.',
+            'description': 'Speak to user. Get reply from user.',
             'parameters': {
               'type': 'object',
               'properties': {
@@ -207,13 +230,13 @@ def handle_task(message):
           'type': 'function',
           'function': {
             'name': 'store_memory',
-            'description': 'Save current thought into memory',
+            'description': 'Save important information into persistent memory',
             'parameters': {
               'type': 'object',
               'properties': {
                 'text': {
                   'type': 'string',
-                  'description': 'the python code to run',
+                  'description': 'the information to store',
                 },
               },
               'required': ['text'],
@@ -244,7 +267,6 @@ def handle_task(message):
 
 def read_and_delete():
     global skipped_rounds
-    text = ''
     # Read the question from the file
     try:
         with open('questions.txt', 'r') as file:
@@ -255,21 +277,49 @@ def read_and_delete():
     # Process the question
     if text:
         print(f'Read Question: {text}')
-        query = f'''User said this to you: {text}. I can respond to it if I want.'''
+        query = f'''User said this: {text}. Respond to user if necessary.
+        Take the past actions into consideration too.
+        You must call speak function to reply to user.
+        PAST ACTION{get_working_memory()}'''
         with open('questions.txt', 'w') as file:
-            file.truncate() 
+            file.truncate()
     elif skipped_rounds < 2:
         print(f'Skipping... Skipped rounds: {skipped_rounds}')
-        query = f'''User didn't say anything. I can do whatever I want. I can also try to start a conversation.'''
+        query = f'''User didn't say anything. You can do whatever You want.
+        You must call speak function to reply to user.
+        Take the past actions into consideration too.
+        Take actions if there are ongong tasks in the PAST ACTION.
+        You can also try to try to speak to user.
+        PAST ACTION{get_working_memory()}'''
     else:
         print(f'Forced to do something. Skipped rounds: {skipped_rounds}')
         skipped_rounds = 0
-        query = f'''User didn't say anything. I have been doing nothing for some time.
-        I feel bored. I must pick some random stuff to do instead of calling do_nothing. I can also try to start a conversation.'''
+        query = f'''User didn't say anything. You have been doing nothing for some time.
+        You feel bored. You must pick some random stuff to do instead of calling do_nothing.
+        You can also try to speak to user.
+        You must call speak function to reply to user.
+        Take the past actions into consideration too.
+        Take actions if there are ongong tasks in the PAST ACTION.
+        PAST ACTION{get_working_memory()}'''
     result = handle_task(query)['message']
     print(result)
     execution_result = execute_function_call(result)
-    store_memory(f'''{query}.\n{result}\n{execution_result}''')
 
-while True:
-    read_and_delete()
+    working_memory_item = ''
+    if text.strip():
+        working_memory_item += f'''USER INPUT:{text}\n'''
+        if execution_result is not None:
+            working_memory_item += f'''{execution_result}'''
+        else:
+            working_memory_item += f'''YOUR REPLY:{result['content']}'''
+    else:
+        if execution_result is not None:
+            working_memory_item += f'''{execution_result}'''
+        else:
+            working_memory_item += f'''YOUR THOUGHT:{result['content']}'''
+
+    store_working_memory(working_memory_item)
+
+if __name__ == "__main__":
+    while True:
+        read_and_delete()
