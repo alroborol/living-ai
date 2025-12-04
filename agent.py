@@ -2,10 +2,29 @@ from bs4 import BeautifulSoup
 import ollama
 from googlesearch import search
 import requests
+import json
+import re
 
 
 LLM_MODEL_NAME = 'mistral-nemo'
 #LLM_MODEL_NAME = 'granite3.1-dense:2b'
+
+# Store current model name globally
+current_model_name = LLM_MODEL_NAME
+
+# List all available Ollama models
+# Use 'model' key instead of 'name' to avoid KeyError
+
+def list_ollama_models():
+    models = ollama.list().get('models', [])
+    return [m.get('model', '') for m in models if 'model' in m]
+
+# Set the current model
+def set_ollama_model(model_name):
+    global current_model_name
+    current_model_name = model_name
+    print(f"Model changed to: {current_model_name}")
+    return current_model_name
 
 def query_gemma2(text):
     options = ollama.Options(
@@ -91,7 +110,7 @@ def get_memory_randomly():
 working_memory_storage = []
 def get_working_memory():
     global working_memory_storage
-    return '\n\n'.join(working_memory_storage)
+    return '\n\n--------------------\n'.join(working_memory_storage)
 
 def store_working_memory(memory):
     global working_memory_storage
@@ -109,6 +128,7 @@ def speak(text, filename='output.txt'):
     except FileNotFoundError:
         with open(filename, 'w') as file:
             file.write(f"{text}\n")
+    return "Waiting for user's response"
 
 def print_speak(filename='output.txt'):
     with open(filename, "r") as f:
@@ -121,6 +141,23 @@ skipped_rounds = 0
 def do_nothing():
     global skipped_rounds
     skipped_rounds += 1
+
+# Tool call statistics
+tool_call_stats = {}
+no_tool_call_rounds = 0
+
+def reset_tool_stats():
+    global tool_call_stats, no_tool_call_rounds
+    tool_call_stats = {}
+    no_tool_call_rounds = 0
+
+def get_tool_stats():
+    global tool_call_stats
+    return tool_call_stats.copy()
+
+def get_no_tool_rounds():
+    global no_tool_call_rounds
+    return no_tool_call_rounds
 
 # Search Google
 def get_info_from_internet(query: str) -> str:
@@ -145,123 +182,65 @@ def get_info_from_internet(query: str) -> str:
 
 # Wrapper function that processes the JSON and calls the specified function
 def execute_function_call(json_input):
-    # Extract function details from the JSON
-    try:
-        json_input = json_input['tool_calls']
-    except KeyError:
-        return None
-    for json_input_item in json_input:
-        print(f'Executing: {json_input}')
-        function_call = json_input_item.get('function')
-        if not function_call:
-            return "Invalid JSON format: 'function' key not found."
+    global tool_call_stats, no_tool_call_rounds
 
-        function_name = function_call.get('name')
-        arguments = function_call.get('arguments', {})
-
-        # Check if the function exists in the current module and call it
-        if function_name in globals():
-            func = globals()[function_name]
-            try:
-                # Execute the function with the given arguments and return the result
-                result = func(**arguments)
-                return f'''ACTION: {function_name}({arguments})
-                CONSEQUENCE: {result}
-                '''
-            except TypeError as e:
-                print(f"Error executing function '{function_name}': {str(e)}")
-                return None
-        else:
-            print(f"Function '{function_name}' is not defined.")
+    # Check if the input follows: ```json{ "function": { "name": "FUNCTION_NAME", "arguments": { /* args */ } } }```
+    if 'function' in json_input and 'name' in json_input:
+        # Extract text between ```json and ```
+        match = re.search(r'```json(.*?)```', json_input, re.DOTALL)
+        if match:
+            json_input = match.group(1).strip()
+        json_input = json.loads(json_input)
+        print(json_input)
+        name = json_input['function']['name']
+        arguments = json_input['function'].get('arguments', {})
+        try:
+            result = globals()[name](**arguments)
+            tool_call_stats[name] = tool_call_stats.get(name, 0) + 1
+            return f"ACTION: {name}({arguments})\nCONSEQUENCE: {result}\n"
+        except TypeError as e:
+            print(f"Error handling function '{json_input}")
             return None
-    print(f'Execution ended')
+    else:
+        no_tool_call_rounds += 1
+        return None
 
 
 def handle_task(message):
     options = ollama.Options(
         temperature=0.6,
         top_p=0.9,
-        num_thread=21# Adjust based on your system's CPU capabilities
+        num_thread=21 # Adjust based on your system's CPU capabilities
     )
-    response = ollama.chat(
-        model=LLM_MODEL_NAME,
-        messages=[{'role': 'user', 'content':
-            message}],
+    # For models that don't support the `tools` parameter, we provide a
+    # system-level description of available functions and require the model to
+    # return a JSON object when it wants to call one. If the model wants to
+    # call a function, it MUST output only valid JSON (no surrounding text)
+    # matching the schema below. Otherwise it may return a normal assistant
+    # text reply.
+    system_prompt = '''You can call the following functions by replying with valid JSON only.
+When you want to call a function, return a single JSON object exactly
+matching this schema (no extra text):
 
-    		# provide a weather checking tool to the model
-        tools=[{
-          'type': 'function',
-          'function': {
-            'name': 'speak',
-            'description': 'Speak to user. Get reply from user.',
-            'parameters': {
-              'type': 'object',
-              'properties': {
-                'text': {
-                  'type': 'string',
-                  'description': 'the words to speak to the user',
-                },
-              },
-              'required': ['text'],
-            },
-          },
-        },
-        {
-          'type': 'function',
-          'function': {
-            'name': 'get_memory',
-            'description': 'Get 3 pieces of memory randomly and think about it',
-            'parameters': {
-              'type': 'object',
-            },
-          },
-        },
-        {
-          'type': 'function',
-          'function': {
-            'name': 'do_nothing',
-            'description': 'Do nothing. Call this when you have nothing to do',
-            'parameters': {
-              'type': 'object',
-            },
-          },
-        },
-        {
-          'type': 'function',
-          'function': {
-            'name': 'store_memory',
-            'description': 'Save important information into persistent memory',
-            'parameters': {
-              'type': 'object',
-              'properties': {
-                'text': {
-                  'type': 'string',
-                  'description': 'the information to store',
-                },
-              },
-              'required': ['text'],
-            },
-          },
-        },
-        {
-          'type': 'function',
-          'function': {
-            'name': 'get_info_from_internet',
-            'description': 'Search for information on Google',
-            'parameters': {
-              'type': 'object',
-              'properties': {
-                'query': {
-                  'type': 'string',
-                  'description': 'the query for Google search',
-                },
-              },
-              'required': ['query'],
-            },
-          },
-        },
-      ],
-      options = options,
+```json
+{ "function": { "name": "FUNCTION_NAME", "arguments": { /* args */ } } }
+```
+
+Available functions:
+- get_memory: call with {}} to think about recent memories.
+- do_nothing: call with {}} to do nothing and have a rest.
+- store_memory: call with {}"text": "..."} to remember something.
+- get_info_from_internet: call with {"query": "..."} to perform a Google search.
+- speak: call with {"text": "..."} to speak to the user.
+
+You can let your thoughts fly and skip calling functions sometimes.
+If you do not need to call any function, return a normal assistant reply (plain text).
+If you call functions, return only the JSON object and nothing else.'''
+
+    response = ollama.generate(
+        model=current_model_name,
+        prompt=f'{system_prompt}.\n{message}',
+        options=options,
     )
     return response
 
@@ -273,35 +252,39 @@ def read_and_delete():
             text = file.read().strip()
     except FileNotFoundError:
         print("File 'questions.txt' not found.")
+        text = ""
 
+    # Prepare PAST ACTION
+    prompt_past = f'''
+You must call speak function to reply to user.
+Take the past actions into consideration too.
+Take actions if there are ongong tasks in the PAST ACTION.
+PAST ACTION stores the following items in chronical order.
+ACTION is the function you called.
+CONSEQUENCE is the response after the function call.
+YOUR THOUGHT is the ideas you come up with without user input.
+USER input is the input from user instead of you.
+YOUR reply is your response to user's input.
+PAST ACTION{get_working_memory()}'''
     # Process the question
     if text:
         print(f'Read Question: {text}')
         query = f'''User said this: {text}. Respond to user if necessary.
-        Take the past actions into consideration too.
-        You must call speak function to reply to user.
-        PAST ACTION{get_working_memory()}'''
+{prompt_past}'''
         with open('questions.txt', 'w') as file:
             file.truncate()
     elif skipped_rounds < 2:
         print(f'Skipping... Skipped rounds: {skipped_rounds}')
         query = f'''User didn't say anything. You can do whatever You want.
-        You must call speak function to reply to user.
-        Take the past actions into consideration too.
-        Take actions if there are ongong tasks in the PAST ACTION.
-        You can also try to try to speak to user.
-        PAST ACTION{get_working_memory()}'''
+    {prompt_past}'''
     else:
         print(f'Forced to do something. Skipped rounds: {skipped_rounds}')
         skipped_rounds = 0
         query = f'''User didn't say anything. You have been doing nothing for some time.
-        You feel bored. You must pick some random stuff to do instead of calling do_nothing.
-        You can also try to speak to user.
-        You must call speak function to reply to user.
-        Take the past actions into consideration too.
-        Take actions if there are ongong tasks in the PAST ACTION.
-        PAST ACTION{get_working_memory()}'''
-    result = handle_task(query)['message']
+You feel bored. You need to choose what to do.
+{prompt_past}
+'''
+    result = handle_task(query)['response']
     print(result)
     execution_result = execute_function_call(result)
 
@@ -311,12 +294,12 @@ def read_and_delete():
         if execution_result is not None:
             working_memory_item += f'''{execution_result}'''
         else:
-            working_memory_item += f'''YOUR REPLY:{result['content']}'''
+            working_memory_item += f'''YOUR REPLY:{result}'''
     else:
         if execution_result is not None:
             working_memory_item += f'''{execution_result}'''
         else:
-            working_memory_item += f'''YOUR THOUGHT:{result['content']}'''
+            working_memory_item += f'''YOUR THOUGHT:{result}'''
 
     store_working_memory(working_memory_item)
 
